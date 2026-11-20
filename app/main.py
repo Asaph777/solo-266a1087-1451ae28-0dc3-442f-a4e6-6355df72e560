@@ -17,6 +17,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Query
 
 from . import db
+from .cache import get_cache
 from .matcher import NetworkIndex, Segment, TrackPoint
 from .schemas import MatchRequest, NetworkCreate, TrajectoryCreate
 from .util import fmt_ts, parse_ts, utcnow
@@ -30,23 +31,15 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="车辆轨迹匹配 API", version="1.0.0", lifespan=lifespan)
 
-# 路网版本快照缓存:(db_path, network_id) -> NetworkIndex
-# 路网版本登记后不可变,因此缓存安全;匹配全程只使用同一快照,不路网修订不影响进行中的分析。
-_index_cache: dict[tuple[str, int], NetworkIndex] = {}
 
-
-def get_index(network_id: int, seg_rows) -> NetworkIndex:
-    key = (db.db_path(), network_id)
-    idx = _index_cache.get(key)
-    if idx is None:
-        segments = [
-            Segment(r["segment_id"], r["start_lat"], r["start_lon"],
-                    r["end_lat"], r["end_lon"], r["length_m"])
-            for r in seg_rows
-        ]
-        idx = NetworkIndex(segments)
-        _index_cache[key] = idx
-    return idx
+def build_index(network_id: int, seg_rows) -> NetworkIndex:
+    """从路网快照行构建不可变索引(仅在缓存未命中时调用)。"""
+    segments = [
+        Segment(r["segment_id"], r["start_lat"], r["start_lon"],
+                r["end_lat"], r["end_lon"], r["length_m"])
+        for r in seg_rows
+    ]
+    return NetworkIndex(segments)
 
 
 # ------------------------------------------------------------------ 路网
@@ -166,20 +159,42 @@ def run_match(body: MatchRequest):
                            (body.network_version,)).fetchone()
         if not net:
             raise HTTPException(404, f"路网版本 '{body.network_version}' 不存在")
-        # 一次性读入该版本快照:分析期间不混用版本
-        seg_rows = conn.execute(
-            "SELECT * FROM segments WHERE network_id = ? ORDER BY id", (net["id"],)
-        ).fetchall()
         pt_rows = conn.execute(
             "SELECT ts, lat, lon FROM trajectory_points WHERE trajectory_id = ? ORDER BY seq",
             (traj["id"],)
         ).fetchall()
+        cache_key = (db.db_path(), net["id"])
+        cache = get_cache()
+        # 命中共享缓存时不再把 2000 条路段整表读入内存;未命中才读快照构建
+        if not cache.is_known(cache_key):
+            seg_rows = conn.execute(
+                "SELECT * FROM segments WHERE network_id = ? ORDER BY id", (net["id"],)
+            ).fetchall()
+        else:
+            seg_rows = None
     finally:
         conn.close()
 
-    index = get_index(net["id"], seg_rows)
-    points = [TrackPoint(parse_ts(r["ts"]), r["lat"], r["lon"]) for r in pt_rows]
-    result = index.match(points)
+    def _builder():
+        # 缓存未命中:重新打开连接读取该版本快照(分析期间不混用版本)
+        conn = db.connect()
+        try:
+            rows = seg_rows
+            if rows is None:
+                rows = conn.execute(
+                    "SELECT * FROM segments WHERE network_id = ? ORDER BY id", (net["id"],)
+                ).fetchall()
+            return build_index(net["id"], rows)
+        finally:
+            conn.close()
+
+    handle = cache.acquire(cache_key, _builder)
+    try:
+        index = handle.index
+        points = [TrackPoint(parse_ts(r["ts"]), r["lat"], r["lon"]) for r in pt_rows]
+        result = index.match(points, sp_lookup=handle.shortest_from)
+    finally:
+        handle.close()
 
     now = fmt_ts(utcnow())
     conn = db.connect()

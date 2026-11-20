@@ -7,6 +7,8 @@ services:
       - "8000:8000"
     environment:
       DATABASE_PATH: /data/app.db
+      # 路网索引与最短路表共用的进程缓存额度(项数;每条已缓存路段、每个可达节点各占一项)
+      CACHE_ITEM_LIMIT: ${CACHE_ITEM_LIMIT:-20000}
     volumes:
       - traj-data:/data
     restart: unless-stopped

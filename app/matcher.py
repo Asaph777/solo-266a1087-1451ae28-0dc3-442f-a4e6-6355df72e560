@@ -70,8 +70,30 @@ class TrackPoint:
     lon: float
 
 
+def dijkstra(adj: dict, src: tuple[float, float]) -> tuple[dict, dict]:
+    """在有向图 adj 上以 src 为源点做 Dijkstra(纯函数,不写任何缓存)。
+
+    返回 (dist, prev):prev[node] = (前驱 node, 经过的 seg_idx)。
+    在缓存锁之外调用,因此其他版本的匹配可以并发继续。
+    """
+    dist: dict[tuple[float, float], float] = {src: 0.0}
+    prev: dict[tuple[float, float], tuple[tuple[float, float], int]] = {}
+    pq: list[tuple[float, tuple[float, float]]] = [(0.0, src)]
+    while pq:
+        d, u = heapq.heappop(pq)
+        if d > dist.get(u, math.inf):
+            continue
+        for v, w, si in adj.get(u, ()):
+            nd = d + w
+            if nd < dist.get(v, math.inf):
+                dist[v] = nd
+                prev[v] = (u, si)
+                heapq.heappush(pq, (nd, v))
+    return dist, prev
+
+
 class NetworkIndex:
-    """单个路网版本的不可变快照:路段表 + 有向图 + 最短路缓存。"""
+    """单个路网版本的不可变快照:路段表 + 有向图(最短路表由外部缓存管理)。"""
 
     def __init__(self, segments: list[Segment]):
         self.segments = segments
@@ -79,6 +101,7 @@ class NetworkIndex:
         self.adj: dict[tuple[float, float], list[tuple[tuple[float, float], float, int]]] = {}
         for i, s in enumerate(segments):
             self.adj.setdefault(s.start_node, []).append((s.end_node, s.length_m, i))
+        # 独立使用(不经进程缓存)时的本地最短路备忘,随索引自身生命周期释放
         self._sp_cache: dict[tuple[float, float], tuple[dict, dict]] = {}
         # 候选预过滤包围盒
         self._bbox = [
@@ -106,37 +129,32 @@ class NetworkIndex:
 
     # --------------------------------------------------------------- 有向图
     def shortest_from(self, src: tuple[float, float]) -> tuple[dict, dict]:
-        """Dijkstra:返回 (dist, prev)。prev[node] = (前驱 node, 经过的 seg_idx)。按源点缓存。"""
+        """独立使用时的本地 Dijkstra 备忘;进程缓存场景由 cache 注入查询。"""
         cached = self._sp_cache.get(src)
         if cached is not None:
             return cached
-        dist: dict[tuple[float, float], float] = {src: 0.0}
-        prev: dict[tuple[float, float], tuple[tuple[float, float], int]] = {}
-        pq: list[tuple[float, tuple[float, float]]] = [(0.0, src)]
-        while pq:
-            d, u = heapq.heappop(pq)
-            if d > dist.get(u, math.inf):
-                continue
-            for v, w, si in self.adj.get(u, ()):
-                nd = d + w
-                if nd < dist.get(v, math.inf):
-                    dist[v] = nd
-                    prev[v] = (u, si)
-                    heapq.heappush(pq, (nd, v))
-        self._sp_cache[src] = (dist, prev)
-        return dist, prev
+        table = dijkstra(self.adj, src)
+        self._sp_cache[src] = table
+        return table
 
-    def connector(self, a: Candidate, b: Candidate) -> tuple[float, list[tuple[int, float, float]]] | None:
+    def connector(
+        self,
+        a: Candidate,
+        b: Candidate,
+        sp_lookup=None,
+    ) -> tuple[float, list[tuple[int, float, float]]] | None:
         """候选 a -> b 沿有向路网的最短连续路径。
 
         返回 (总里程, [(seg_idx, from_offset, to_offset), ...]);不连通返回 None。
+        sp_lookup(src) 由调用方注入(进程缓存句柄);为 None 时用本地备忘。
         """
         sa = self.segments[a.seg_idx]
         sb = self.segments[b.seg_idx]
         if a.seg_idx == b.seg_idx and b.offset_m >= a.offset_m - 1e-9:
             # 同一条有向路段且顺向
             return b.offset_m - a.offset_m, [(a.seg_idx, a.offset_m, b.offset_m)]
-        dist, prev = self.shortest_from(sa.end_node)
+        lookup = sp_lookup if sp_lookup is not None else self.shortest_from
+        dist, prev = lookup(sa.end_node)
         if sb.start_node not in dist:
             return None
         total = (sa.length_m - a.offset_m) + dist[sb.start_node] + b.offset_m
@@ -155,7 +173,7 @@ class NetworkIndex:
         return total, pieces
 
     # --------------------------------------------------------------- Viterbi
-    def _viterbi(self, pts: list[TrackPoint], cands: list[list[Candidate]]):
+    def _viterbi(self, pts: list[TrackPoint], cands: list[list[Candidate]], sp_lookup=None):
         """返回 (最优候选下标序列, None);若第 k 列整体不可达,返回 (None, k)。"""
         n = len(pts)
         emits = [[-0.5 * (c.dist_m / EMISSION_SIGMA_M) ** 2 for c in cl] for cl in cands]
@@ -170,7 +188,7 @@ class NetworkIndex:
                 for i, ca in enumerate(cands[k - 1]):
                     if dp[i] == NEG_INF:
                         continue
-                    route = self.connector(ca, cb)
+                    route = self.connector(ca, cb, sp_lookup)
                     if route is None:
                         continue
                     lp = dp[i] - abs(route[0] - linear) / TRANSITION_BETA_M
@@ -191,20 +209,20 @@ class NetworkIndex:
         path.reverse()
         return path, None
 
-    def _match_run(self, points, idxs, cands, pieces):
+    def _match_run(self, points, idxs, cands, pieces, sp_lookup=None):
         """对一段连续有候选的点列做 Viterbi;不连通则断开并递归(断开处记为缺口)。"""
         pts = [points[i] for i in idxs]
         cl = [cands[i] for i in idxs]
-        path, fail_col = self._viterbi(pts, cl)
+        path, fail_col = self._viterbi(pts, cl, sp_lookup)
         if path is not None:
             pieces.append((idxs, path))
             return
         # fail_col 列整体不可达:在 fail_col-1 与 fail_col 之间断开
-        self._match_run(points, idxs[:fail_col], cands, pieces)
-        self._match_run(points, idxs[fail_col:], cands, pieces)
+        self._match_run(points, idxs[:fail_col], cands, pieces, sp_lookup)
+        self._match_run(points, idxs[fail_col:], cands, pieces, sp_lookup)
 
     # --------------------------------------------------------------- 结果组装
-    def _build_visits(self, points, idxs, path, cands):
+    def _build_visits(self, points, idxs, path, cands, sp_lookup=None):
         """把一段匹配结果展开为连续路段序列,并按里程比例插值进入/离开时刻。"""
         pts = [points[i] for i in idxs]
         chosen = [cands[i][p] for i, p in zip(idxs, path)]
@@ -214,7 +232,7 @@ class NetworkIndex:
             raw.append((c.seg_idx, pts[0].ts, pts[0].ts, 0.0))
         for k in range(len(chosen) - 1):
             a, b = chosen[k], chosen[k + 1]
-            route = self.connector(a, b)
+            route = self.connector(a, b, sp_lookup)
             if route is None:  # 理论上不会发生(Viterbi 已保证连通),防御性跳过
                 continue
             _, parts = route
@@ -243,8 +261,12 @@ class NetworkIndex:
                 merged.append([si, te, tl, dd])
         return [tuple(m) for m in merged]
 
-    def match(self, points: list[TrackPoint]) -> dict:
-        """对按时间升序的轨迹点列执行匹配,返回路径、缺口与统计。"""
+    def match(self, points: list[TrackPoint], sp_lookup=None) -> dict:
+        """对按时间升序的轨迹点列执行匹配,返回路径、缺口与统计。
+
+        sp_lookup(src) 由进程缓存句柄注入;为 None 时使用本索引的本地备忘,
+        因此 NetworkIndex 独立使用时行为与原先一致。
+        """
         n = len(points)
         cands = [self.candidates(p.lat, p.lon) for p in points]
 
@@ -258,14 +280,14 @@ class NetworkIndex:
             j = i
             while j + 1 < n and cands[j + 1]:
                 j += 1
-            self._match_run(points, list(range(i, j + 1)), cands, pieces)
+            self._match_run(points, list(range(i, j + 1)), cands, pieces, sp_lookup)
             i = j + 1
 
         # 2) 展开为连续路径
         visits: list[tuple] = []
         ranges: list[tuple[int, int]] = []
         for idxs, path in pieces:
-            v = self._build_visits(points, idxs, path, cands)
+            v = self._build_visits(points, idxs, path, cands, sp_lookup)
             if v:
                 visits.extend(v)
                 ranges.append((idxs[0], idxs[-1]))
